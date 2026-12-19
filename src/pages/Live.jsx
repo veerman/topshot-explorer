@@ -206,7 +206,27 @@ const dash = <span className="mkt-dim">-</span>;
  * identity in the store across polls, and the age tick bypasses this
  * entirely via AgeCell's own subscription.
  */
-const EventRow = memo(function EventRow({ rec, isOpen, onToggle, dbMaps, momentInfo, packInfo, partyInfo, showColl }) {
+// Which Top Shot moment id a row resolves via momentInfo (null for packs,
+// edition offers, and non-Top-Shot rows), so Live passes only that row's
+// resolved entry into memoized EventRow instead of the whole Map.
+function rowMomentId(rec) {
+  const d = rec.data || {};
+  if (rec.type === TRANSFER_TYPE) return d.id != null ? Number(d.id) : null;
+  const n = shortName(rec.type);
+  if (n === "NFTStorefrontV2.ListingAvailable" || n === "NFTStorefrontV2.ListingCompleted") {
+    return isTopShotType(d.nftType) && d.nftID != null ? Number(d.nftID) : null;
+  }
+  if (n === "OffersV2.OfferAvailable" || n === "OffersV2.OfferCompleted") {
+    if (!isTopShotType(d.nftType)) return null;
+    const p = d.offerParamsString || {};
+    const nid = d.nftId ?? p.nftId ?? p.nftID;
+    return nid != null ? Number(nid) : null;
+  }
+  if (n === "PackNFT.Opened" || n.startsWith("PackNFT.")) return null;
+  return d.id != null ? Number(d.id) : null;
+}
+
+const EventRow = memo(function EventRow({ rec, isOpen, onToggle, dbMaps, rowMoment, pack, party, packMomentInfo, showColl }) {
   const stop = (e) => e.stopPropagation();
   const d = rec.data || {};
   const n = shortName(rec.type);
@@ -234,15 +254,16 @@ const EventRow = memo(function EventRow({ rec, isOpen, onToggle, dbMaps, momentI
 
   const momentUrl = (momentID) => externalNftUrl(TOPSHOT_NFT_TYPE, momentID);
 
+  const rawInfoOf = (momentID) => (packMomentInfo ? packMomentInfo.get(Number(momentID)) : rowMoment);
   const infoOf = (momentID) => {
-    const info = momentInfo.get(Number(momentID));
+    const info = rawInfoOf(momentID);
     return info && info.status === "done" ? info : null;
   };
   const resolvedOwnerOf = (momentID) => infoOf(momentID)?.owner ?? null;
 
   /** Who the moment left during its transaction (the absorbed Withdraw's from). */
   const movedFromOf = (momentID) => {
-    const info = momentInfo.get(Number(momentID));
+    const info = rawInfoOf(momentID);
     return (info && info.movedFrom) || null;
   };
 
@@ -294,8 +315,7 @@ const EventRow = memo(function EventRow({ rec, isOpen, onToggle, dbMaps, momentI
       // The transaction's own standard NFT moves (sale) or its authorizer
       // (delist), once that lookup has landed; never the moment's cached
       // holder, which is whoever held it when the moment was first seen
-      const p = partyInfo.get(`${rec.txId}:${d.nftID}`);
-      return p ? list(["seller", p.from], ["buyer", p.to]) : [];
+      return party ? list(["seller", party.from], ["buyer", party.to]) : [];
     }
     if (n === "OffersV2.OfferAvailable") return list(["buyer", d.offerAddress]);
     if (n === "OffersV2.OfferCompleted") {
@@ -306,8 +326,7 @@ const EventRow = memo(function EventRow({ rec, isOpen, onToggle, dbMaps, momentI
     if (n === "TopShot.Deposit") return list(["to", d.to]);
     if (n === "TopShot.Withdraw") return list(["from", d.from]);
     if (n === "PackNFT.Opened") {
-      const contents = packInfo.get(rec.txId);
-      return contents ? list(["from", contents.from], ["to", contents.to]) : [];
+      return pack ? list(["from", pack.from], ["to", pack.to]) : [];
     }
     return [];
   };
@@ -389,10 +408,9 @@ const EventRow = memo(function EventRow({ rec, isOpen, onToggle, dbMaps, momentI
     if (n === "PackNFT.Opened") {
       // The pack's contents are the TopShot deposits in the same
       // transaction; each pull is a child row below
-      const contents = packInfo.get(rec.txId);
-      const note = !contents ? "reading contents..."
-        : contents.ids.length === 0 ? "no moments deposited in this transaction"
-        : `${contents.ids.length} moment${contents.ids.length === 1 ? "" : "s"} pulled`;
+      const note = !pack ? "reading contents..."
+        : pack.ids.length === 0 ? "no moments deposited in this transaction"
+        : `${pack.ids.length} moment${pack.ids.length === 1 ? "" : "s"} pulled`;
       return { ...packIdentity(d.id), notes: [dim(note)] };
     }
     if (n.startsWith("PackNFT.")) {
@@ -411,9 +429,8 @@ const EventRow = memo(function EventRow({ rec, isOpen, onToggle, dbMaps, momentI
    *  the bottom until their lookup lands */
   const packPulls = () => {
     if (n !== "PackNFT.Opened") return [];
-    const contents = packInfo.get(rec.txId);
-    if (!contents || contents.ids.length === 0) return [];
-    return contents.ids
+    if (!pack || pack.ids.length === 0) return [];
+    return pack.ids
       .map((id) => ({ id, info: infoOf(id) }))
       .sort((x, y) => {
         const sx = x.info ? Number(x.info.serial) : Infinity;
@@ -452,12 +469,12 @@ const EventRow = memo(function EventRow({ rec, isOpen, onToggle, dbMaps, momentI
         <AgeCell ts={rec.ts} height={rec.height} />
         <td className="mkt-event">
           <a
-            href={`https://flow.reruncode.com/#/tx/${rec.txId}`}
+            href={`https://flowlive.reruncode.com/#/tx/${rec.txId}`}
             target="_blank"
             rel="noreferrer"
             className={`mkt-badge kind-${b.kind}`}
             onClick={stop}
-            title={`View transaction ${rec.txId} on flow.reruncode.com`}
+            title={`View transaction ${rec.txId} on flowlive.reruncode.com`}
           >
             {b.label}
           </a>
@@ -548,6 +565,7 @@ export function Live() {
         if (cache.size <= MOMENT_CACHE_MAX) break;
         cache.delete(id);
       }
+      dirtyRef.current.moment = true;
       setMomentInfo(new Map(cache));
     }, 50);
   }, []);
@@ -684,6 +702,7 @@ export function Live() {
       } catch { /* row keeps the bare pack id */ }
       pendingPacksRef.current.delete(txId);
       packCacheRef.current.set(txId, result);
+      dirtyRef.current.pack = true;
       setPackInfo(new Map(packCacheRef.current));
     });
     pumpLookups(lookupQueueRef.current);
@@ -717,13 +736,15 @@ export function Live() {
       } catch { /* row keeps an empty Accounts cell */ }
       pendingPartiesRef.current.delete(key);
       partyCacheRef.current.set(key, result);
+      dirtyRef.current.party = true;
       setPartyInfo(new Map(partyCacheRef.current));
     });
     pumpLookups(lookupQueueRef.current);
   }, []);
 
   // Hydrate the lookup caches from the previous session before any rows
-  // arrive, then write them back (debounced) as new resolutions land
+  // arrive, then write them back (debounced) only after new lookups land
+  const dirtyRef = useRef({ moment: false, pack: false, party: false });
   useEffect(() => {
     const m = loadStoredMap(MOMENT_CACHE_KEY);
     if (m && m.size > 0) {
@@ -743,21 +764,27 @@ export function Live() {
   }, []);
 
   useEffect(() => {
+    if (!dirtyRef.current.moment) return undefined;
     const t = setTimeout(() => {
+      dirtyRef.current.moment = false;
       storeMap(MOMENT_CACHE_KEY, new Map([...momentInfo].filter(([, v]) => v.status === "done")), MOMENT_CACHE_MAX);
     }, 1500);
     return () => clearTimeout(t);
   }, [momentInfo]);
 
   useEffect(() => {
+    if (!dirtyRef.current.pack) return undefined;
     const t = setTimeout(() => {
+      dirtyRef.current.pack = false;
       storeMap(PACK_CACHE_KEY, new Map([...packInfo].filter(([, v]) => v.ids && v.ids.length > 0)), PACK_CACHE_MAX);
     }, 1500);
     return () => clearTimeout(t);
   }, [packInfo]);
 
   useEffect(() => {
+    if (!dirtyRef.current.party) return undefined;
     const t = setTimeout(() => {
+      dirtyRef.current.party = false;
       storeMap(PARTY_CACHE_KEY, new Map([...partyInfo].filter(([, v]) => v.from || v.to)), PARTY_CACHE_MAX);
     }, 1500);
     return () => clearTimeout(t);
@@ -1137,19 +1164,26 @@ export function Live() {
               </tr>
             </thead>
             <tbody>
-              {shown.map((r) => (
-                <EventRow
-                  key={r.key}
-                  rec={r}
-                  isOpen={expanded.has(r.key)}
-                  onToggle={toggleExpand}
-                  dbMaps={dbMaps}
-                  momentInfo={momentInfo}
-                  packInfo={packInfo}
-                  partyInfo={partyInfo}
-                  showColl={showColl}
-                />
-              ))}
+              {shown.map((r) => {
+                const mid = rowMomentId(r);
+                const sn = shortName(r.type);
+                const isPack = sn === "PackNFT.Opened";
+                const isListingDone = sn === "NFTStorefrontV2.ListingCompleted";
+                return (
+                  <EventRow
+                    key={r.key}
+                    rec={r}
+                    isOpen={expanded.has(r.key)}
+                    onToggle={toggleExpand}
+                    dbMaps={dbMaps}
+                    rowMoment={mid !== null ? (momentInfo.get(mid) || null) : null}
+                    pack={isPack ? (packInfo.get(r.txId) || null) : null}
+                    party={isListingDone ? (partyInfo.get(`${r.txId}:${r.data && r.data.nftID}`) || null) : null}
+                    packMomentInfo={isPack ? momentInfo : null}
+                    showColl={showColl}
+                  />
+                );
+              })}
             </tbody>
           </table>
           </div>

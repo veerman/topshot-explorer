@@ -7,9 +7,10 @@
 //
 //   node scripts/wall-reset.mjs --yes [--file]
 
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { writeJsonAtomic } from "./lib/json-file.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const FILE = `${ROOT}data/early_adopters.json`;
@@ -43,7 +44,7 @@ console.log(`hosted wall emptied (${before} signatures removed); the next signat
 if (process.argv.includes("--file")) {
   const file = JSON.parse(readFileSync(FILE, "utf8"));
   const n = (file.entries || []).length;
-  writeFileSync(FILE, JSON.stringify({ foldedAt: null, dropped: [], entries: [] }, null, 1) + "\n");
+  writeJsonAtomic(FILE, { foldedAt: null, dropped: [], entries: [] }, { space: 1, trailing: "\n" });
   console.log(`data/early_adopters.json emptied (${n} entries); deploy to publish the empty wall`);
 } else if ((JSON.parse(readFileSync(FILE, "utf8")).entries || []).length > 0) {
   console.log("note: data/early_adopters.json still holds folded entries; add --file to empty it too");

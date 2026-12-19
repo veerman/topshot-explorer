@@ -9,54 +9,19 @@ import { runSmartSync } from "./services/sync.coordinator";
 import { Navbar } from "./components/Navbar";
 
 // Only the landing page ships in the entry bundle. Every other page is
-// its own chunk, loaded on first visit; the idle prefetch below then
-// warms EVERY chunk right after startup, so in-app navigation never
-// waits on the network (the split only lightens the first paint).
+// its own chunk, loaded on demand when visited so startup bandwidth and
+// the main thread stay free for IndexedDB seeding and sync.
 import { Home } from "./pages/Home";
-
-const loadPlays = () => import("./pages/Plays");
-const loadPlayDetail = () => import("./pages/PlayDetail");
-const loadSets = () => import("./pages/Sets");
-const loadSetDetail = () => import("./pages/SetDetail");
-const loadAccount = () => import("./pages/Account");
-const loadAccountOffers = () => import("./pages/AccountOffers");
-const loadOffers = () => import("./pages/Offers");
-const loadSettings = () => import("./pages/Settings");
-const loadPlayers = () => import("./pages/Players");
-const loadPlayerDetail = () => import("./pages/PlayerDetail");
-const loadTeams = () => import("./pages/Teams");
-const loadTeamDetail = () => import("./pages/TeamDetail");
-const loadAbout = () => import("./pages/About");
-const loadArenas = () => import("./pages/Arenas");
-const loadSeasons = () => import("./pages/Seasons");
-const loadCalendar = () => import("./pages/Calendar");
-const loadLive = () => import("./pages/Live");
-const loadCorrections = () => import("./pages/Corrections");
-const loadEditionDetail = () => import("./pages/EditionDetail");
-const loadArenaDetail = () => import("./pages/ArenaDetail");
-const loadAnnotate = () => import("./pages/Annotate");
-const loadAssets = () => import("./pages/Assets");
-const loadLegacy = () => import("./pages/Legacy");
-const loadGlossary = () => import("./pages/Glossary");
-const loadCubeLab = () => import("./pages/CubeLab");
-const loadEarlyAdopters = () => import("./pages/EarlyAdopters");
-
-const PAGE_LOADERS = [
-  loadPlays, loadPlayDetail, loadSets, loadSetDetail, loadAccount,
-  loadAccountOffers, loadOffers, loadSettings, loadPlayers, loadPlayerDetail,
-  loadTeams, loadTeamDetail, loadAbout, loadArenas, loadSeasons, loadCalendar,
-  loadLive, loadCorrections, loadEditionDetail, loadArenaDetail, loadAnnotate, loadAssets, loadLegacy, loadGlossary, loadCubeLab, loadEarlyAdopters
-];
 
 // Pages export named components; lazy() wants a default
 const page = (load, name) => lazy(() => load().then((m) => ({ default: m[name] })));
 
-const Plays = page(loadPlays, "Plays");
-const PlayDetail = page(loadPlayDetail, "PlayDetail");
-const Sets = page(loadSets, "Sets");
-const SetDetail = page(loadSetDetail, "SetDetail");
-const Account = page(loadAccount, "Account");
-const AccountOffers = page(loadAccountOffers, "AccountOffers");
+const Plays = page(() => import("./pages/Plays"), "Plays");
+const PlayDetail = page(() => import("./pages/PlayDetail"), "PlayDetail");
+const Sets = page(() => import("./pages/Sets"), "Sets");
+const SetDetail = page(() => import("./pages/SetDetail"), "SetDetail");
+const Account = page(() => import("./pages/Account"), "Account");
+const AccountOffers = page(() => import("./pages/AccountOffers"), "AccountOffers");
 
 // One page instance per address. Moving between two accounts (the parent
 // and child chips, the linked-account arrows) used to reuse the mounted
@@ -70,26 +35,26 @@ function AccountOffersPage() {
   const { address } = useParams();
   return <AccountOffers key={address} />;
 }
-const Offers = page(loadOffers, "Offers");
-const Settings = page(loadSettings, "Settings");
-const EarlyAdopters = page(loadEarlyAdopters, "EarlyAdopters");
-const Players = page(loadPlayers, "Players");
-const PlayerDetail = page(loadPlayerDetail, "PlayerDetail");
-const Teams = page(loadTeams, "Teams");
-const TeamDetail = page(loadTeamDetail, "TeamDetail");
-const About = page(loadAbout, "About");
-const Arenas = page(loadArenas, "Arenas");
-const Seasons = page(loadSeasons, "Seasons");
-const Calendar = page(loadCalendar, "Calendar");
-const Live = page(loadLive, "Live");
-const Corrections = page(loadCorrections, "Corrections");
-const EditionDetail = page(loadEditionDetail, "EditionDetail");
-const ArenaDetail = page(loadArenaDetail, "ArenaDetail");
-const Annotate = page(loadAnnotate, "Annotate");
-const Assets = page(loadAssets, "Assets");
-const Legacy = page(loadLegacy, "Legacy");
-const Glossary = page(loadGlossary, "Glossary");
-const CubeLab = page(loadCubeLab, "CubeLab");
+const Offers = page(() => import("./pages/Offers"), "Offers");
+const Settings = page(() => import("./pages/Settings"), "Settings");
+const EarlyAdopters = page(() => import("./pages/EarlyAdopters"), "EarlyAdopters");
+const Players = page(() => import("./pages/Players"), "Players");
+const PlayerDetail = page(() => import("./pages/PlayerDetail"), "PlayerDetail");
+const Teams = page(() => import("./pages/Teams"), "Teams");
+const TeamDetail = page(() => import("./pages/TeamDetail"), "TeamDetail");
+const About = page(() => import("./pages/About"), "About");
+const Arenas = page(() => import("./pages/Arenas"), "Arenas");
+const Seasons = page(() => import("./pages/Seasons"), "Seasons");
+const Calendar = page(() => import("./pages/Calendar"), "Calendar");
+const Live = page(() => import("./pages/Live"), "Live");
+const Corrections = page(() => import("./pages/Corrections"), "Corrections");
+const EditionDetail = page(() => import("./pages/EditionDetail"), "EditionDetail");
+const ArenaDetail = page(() => import("./pages/ArenaDetail"), "ArenaDetail");
+const Annotate = page(() => import("./pages/Annotate"), "Annotate");
+const Assets = page(() => import("./pages/Assets"), "Assets");
+const Legacy = page(() => import("./pages/Legacy"), "Legacy");
+const Glossary = page(() => import("./pages/Glossary"), "Glossary");
+const CubeLab = page(() => import("./pages/CubeLab"), "CubeLab");
 
 // Initialize FCL immediately on load to prevent child components from querying before FCL is ready
 initFCL();
@@ -132,21 +97,29 @@ function ScrollToTop() {
       const target = scrollPositions.get(location.key) || 0;
       if (target > 0) {
         // Wait for the page to grow back to the height it had; give up
-        // after two seconds and settle for what is there
+        // after two seconds and settle for what is there. Cancelled on
+        // the next navigation so an old timer never yanks the new page.
         let tries = 0;
+        let timer = null;
+        let cancelled = false;
         const attempt = () => {
+          if (cancelled) return;
           const max = document.documentElement.scrollHeight - window.innerHeight;
           if (max >= target || tries >= 20) { window.scrollTo(0, Math.min(target, Math.max(0, max))); return; }
           tries++;
-          setTimeout(attempt, 100);
+          timer = setTimeout(attempt, 100);
         };
         attempt();
-        return;
+        return () => {
+          cancelled = true;
+          if (timer !== null) clearTimeout(timer);
+        };
       }
     }
     const edition = editionPage(location.pathname);
-    if (edition && edition === editionPage(from)) return;
+    if (edition && edition === editionPage(from)) return undefined;
     window.scrollTo(0, 0);
+    return undefined;
   }, [location.key, type, location.pathname]);
   return null;
 }
@@ -155,18 +128,6 @@ function App() {
   // Initialize database sync on startup
   useEffect(() => {
     runSmartSync();
-  }, []);
-
-  // Warm every page chunk once the browser is idle: first paint stays
-  // light, later navigation is served from cache
-  useEffect(() => {
-    const warm = () => PAGE_LOADERS.forEach((load) => load().catch(() => { /* offline: the route loads on demand */ }));
-    if (typeof window.requestIdleCallback === "function") {
-      const id = window.requestIdleCallback(warm, { timeout: 4000 });
-      return () => window.cancelIdleCallback(id);
-    }
-    const id = setTimeout(warm, 2500);
-    return () => clearTimeout(id);
   }, []);
 
   return (

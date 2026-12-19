@@ -6,15 +6,25 @@
 // same-origin proxy (deploy/cloudflare passes GET /flow/* straight
 // through), the default build talks to Flow directly.
 
+import { fromBase64, decodeCadence as decodeCadenceValue } from "./flow.query.js";
+
 export const restBase = () =>
   (typeof import.meta.env !== "undefined" && import.meta.env.VITE_FLOW_ACCESS_NODE) ||
   "https://rest-mainnet.onflow.org";
 
 // The REST API caps an events range at 250 heights per request.
 export const MAX_EVENT_SPAN = 250;
+const REST_TIMEOUT_MS = 25000;
 
 async function getJson(path) {
-  const res = await fetch(restBase() + path);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REST_TIMEOUT_MS);
+  let res;
+  try {
+    res = await fetch(restBase() + path, { signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
     try {
@@ -46,71 +56,17 @@ export async function getEvents(type, startHeight, endHeight) {
 }
 
 // ---------- JSON-Cadence decoding ----------
-
-const SMALL_INTS = new Set([
-  "Int", "Int8", "Int16", "Int32", "Int64",
-  "UInt", "UInt8", "UInt16", "UInt32", "UInt64",
-  "Word8", "Word16", "Word32", "Word64"
-]);
-
-/**
- * A JSON-Cadence value tree to plain JS. Integers become Numbers when they
- * fit safely and stay strings otherwise; UFix64 stays a string so no
- * precision is invented; Type values collapse to their type ID.
- */
+// Shared with flow.query.js; numericInts coerces safe integers to Numbers
+// while keeping UFix64 as strings so no precision is invented.
 export function decodeCadence(node) {
   if (node === null || node === undefined) return null;
-  const { type, value } = node;
-  switch (type) {
-    case "Optional":
-      return value === null ? null : decodeCadence(value);
-    case "Bool":
-      return value === true || value === "true";
-    case "String":
-    case "Character":
-    case "Address":
-    case "Path":
-      return value;
-    case "UFix64":
-    case "Fix64":
-      return value;
-    case "Array":
-      return (value || []).map(decodeCadence);
-    case "Dictionary": {
-      const out = {};
-      for (const entry of value || []) {
-        out[String(decodeCadence(entry.key))] = decodeCadence(entry.value);
-      }
-      return out;
-    }
-    case "Event":
-    case "Struct":
-    case "Resource":
-    case "Enum": {
-      const out = {};
-      for (const f of (value && value.fields) || []) {
-        out[f.name] = decodeCadence(f.value);
-      }
-      return out;
-    }
-    case "Type": {
-      const st = value && value.staticType;
-      if (typeof st === "string") return st;
-      return (st && st.typeID) || null;
-    }
-    default:
-      if (SMALL_INTS.has(type) || type === "Int128" || type === "Int256" || type === "UInt128" || type === "UInt256") {
-        const n = Number(value);
-        return Number.isSafeInteger(n) ? n : value;
-      }
-      return value;
-  }
+  return decodeCadenceValue(node, { numericInts: true });
 }
 
 /** Decode one REST event's base64 payload to a flat {field: value} object. */
 export function decodeEventPayload(payloadB64) {
   try {
-    const parsed = JSON.parse(atob(payloadB64));
+    const parsed = JSON.parse(fromBase64(payloadB64));
     const decoded = decodeCadence(parsed);
     return decoded && typeof decoded === "object" ? decoded : {};
   } catch {

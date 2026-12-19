@@ -35,7 +35,7 @@
 import { readFileSync, existsSync, mkdirSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { spawn } from "node:child_process";
-import * as fcl from "@onflow/fcl";
+import { query, setAccessNode } from "../src/services/flow.query.js";
 import { restBase, getSealedHeight } from "../src/services/flowEvents.service.js";
 import {
   emptyBook, emptyState, bookFromObjects, indexBook, addOffer, foldEvents, blockTimeMs,
@@ -65,7 +65,7 @@ const ENUM_CONCURRENCY = 4;
 const DETAIL_CHUNK = 5000;
 const RETRY = { attempts: 5, backoffMs: 1000 };
 
-fcl.config({ "accessNode.api": restBase() });
+setAccessNode(restBase());
 
 // ---- sources -------------------------------------------------------------
 
@@ -181,19 +181,35 @@ async function verify(foldedBook, state) {
     known.set(String(offerId), { buyer, offerId: String(offerId), amount, level, setId, playId, subId, nftId, purchased: 1, collection, blob, createdAt });
   }
   const createdAt = (id) => (known.get(id) || {}).createdAt || state.created[id] || 0;
+  // Index folded offers by buyer so a buyer whose live query fails after
+  // retries keeps their folded book instead of silently disappearing
+  const foldedByBuyer = new Map();
+  for (const o of known.values()) {
+    const list = foldedByBuyer.get(o.buyer) || [];
+    list.push(o);
+    foldedByBuyer.set(o.buyer, list);
+  }
 
   const verified = emptyBook();
   const idx = indexBook(verified);
   const buyers = state.buyers;
-  let done = 0, failed = 0, detailCalls = 0, liveOffers = 0;
+  let done = 0, failed = 0, preserved = 0, detailCalls = 0, liveOffers = 0;
   const liveIds = new Set();
   await runPool(buyers, ENUM_CONCURRENCY, async (buyer) => {
     try {
-      const ids = (await fcl.query({ cadence: IDS_CADENCE, args: (arg, t) => [arg(buyer, t.Address)] })).map(String);
+      const ids = (await withRetries(
+        () => query({ cadence: IDS_CADENCE, args: (arg, t) => [arg(buyer, t.Address)] }),
+        `offer ids ${buyer}`,
+        RETRY
+      )).map(String);
       const fresh = ids.filter((id) => !known.has(id));
       for (let i = 0; i < fresh.length; i += DETAIL_CHUNK) {
         const chunk = fresh.slice(i, i + DETAIL_CHUNK);
-        const rows = await fcl.query({ cadence: DETAILS_CADENCE, args: (arg, t) => [arg(buyer, t.Address), arg(chunk, t.Array(t.UInt64))] });
+        const rows = await withRetries(
+          () => query({ cadence: DETAILS_CADENCE, args: (arg, t) => [arg(buyer, t.Address), arg(chunk, t.Array(t.UInt64))] }),
+          `offer details ${buyer}`,
+          RETRY
+        );
         detailCalls++;
         for (const [offerId, amount, level, setId, playId, subId, nftId, purchased, nftType, blob] of rows) {
           known.set(String(offerId), { buyer, offerId: String(offerId), amount: Number(amount), level, setId, playId, subId, nftId, purchased: Number(purchased), collection: collectionOf(nftType) || "TopShot", blob, createdAt: createdAt(String(offerId)) });
@@ -204,14 +220,25 @@ async function verify(foldedBook, state) {
         if (!o) continue; // the chain listed it but would not borrow it
         liveIds.add(id);
         liveOffers++;
-        addOffer(verified, { ...o, buyer, createdAt: createdAt(id) }, idx);
+        addOffer(verified, { ...o, buyer, createdAt: createdAt(id) }, idx, { deferSort: true });
       }
     } catch {
       failed++;
+      for (const o of foldedByBuyer.get(buyer) || []) {
+        liveIds.add(o.offerId);
+        liveOffers++;
+        preserved++;
+        addOffer(verified, o, idx, { deferSort: true });
+      }
     }
     done++;
     if (done % 100 === 0) console.log(`  ${done}/${buyers.length} buyers`);
   });
+  verified.other.sort((a, b) => b[1] - a[1]);
+  const maxFailed = Math.max(5, Math.floor(buyers.length * 0.02));
+  if (failed > maxFailed) {
+    throw new Error(`verify aborted: ${failed} of ${buyers.length} buyers failed (limit ${maxFailed}); refusing to publish an incomplete book`);
+  }
   // Creation times only matter for offers still standing
   for (const id of Object.keys(state.created)) if (!liveIds.has(id)) delete state.created[id];
   for (const id of liveIds) if (!state.created[id] && createdAt(id)) state.created[id] = createdAt(id);
@@ -222,7 +249,7 @@ async function verify(foldedBook, state) {
   for (const id of liveIds) if (!foldedIds.has(id)) missing++;
   const foldedLive = indexBook(foldedBook);
   for (const id of foldedLive.keys()) if (!liveIds.has(id)) extra++;
-  console.log(`verify done: ${liveOffers} live offers in ${buyers.length} buyers' books (${failed} unreadable, ${detailCalls} detail calls); drift vs fold: ${missing} unseen by the fold, ${extra} gone from the chain`);
+  console.log(`verify done: ${liveOffers} live offers in ${buyers.length} buyers' books (${failed} unreadable, ${preserved} folded offers preserved, ${detailCalls} detail calls); drift vs fold: ${missing} unseen by the fold, ${extra} gone from the chain`);
   return verified;
 }
 

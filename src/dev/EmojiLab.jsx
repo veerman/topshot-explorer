@@ -122,7 +122,7 @@ export default function EmojiLab() {
               {families.map((f) => (
                 <th
                   key={f.key}
-                  title={`${f.note} — drag to reorder`}
+                  title={`${f.note}; drag to reorder`}
                   draggable
                   onDragStart={() => { dragState.key = f.key; }}
                   onDragOver={(e) => { e.preventDefault(); setDropTarget(f.key); }}

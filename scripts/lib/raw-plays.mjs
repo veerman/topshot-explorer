@@ -2,12 +2,13 @@
 // atlas-tags). Fetches every play through the app's own fcl.service so the
 // scripts see exactly what the app syncs, with a --raw/--save-raw snapshot
 // option for repeat runs without a full chain fetch.
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import { initFCL, getTopshotStats, fetchPlayBatch } from "../../src/services/fcl.service.js";
 import { withRetries } from "./retry.mjs";
 import { runPool } from "./pool.mjs";
 import { ROOT } from "./paths.mjs";
+import { writeJsonAtomic } from "./json-file.mjs";
 
 const BATCH_SIZE = 200;
 const CONCURRENCY = 3;
@@ -79,7 +80,7 @@ export async function loadRawPlays({ rawPath = null, saveRawPath = null, previou
   console.log("Fetching play metadata from Flow...");
   const raw = await fetchRawPlays(previousRaw);
   if (saveRawPath) {
-    writeFileSync(path.resolve(saveRawPath), JSON.stringify(raw));
+    writeJsonAtomic(path.resolve(saveRawPath), raw);
     console.log(`Saved raw snapshot to ${saveRawPath}`);
   }
   return raw;

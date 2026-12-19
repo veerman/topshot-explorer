@@ -11,7 +11,6 @@ import { CORE_MEDIA_FIELDS, isDeadMediaCid, isMismintPlay, formatCoveragePct } f
 // read this instead of pulling the 5.7MB per-CID lookup on the landing page
 import ipfsMediaStats from "../../data/ipfs_media_summary.json";
 import { subscribeSyncStatus, isSyncCompleteStage } from "../services/sync.coordinator";
-import { runDataAudits, buildCorrectionLedger, summarizeLedger } from "../services/audit.service";
 import { getCalculatedPlayTags, buildTsdIndex, buildMintClock, getSeriesInfo, isWnbaTeamId as isWnbaId, TAG_BADGES, ROOKIE_TAGS, REWARD_TAGS, editionTags, withTags, mintEra, parentSeason, resolveVenue } from "../services/overrides.service";
 import { PARALLEL_ORDER, PARALLEL_COLORS, parallelGroup } from "../services/parallel.groups";
 import playsExclude from "../../data/plays_exclude.json";
@@ -647,6 +646,7 @@ export function Home() {
   const [teams, setTeams] = useState([]);
   const [editions, setEditions] = useState([]);
   const [ipfsRecords, setIpfsRecords] = useState([]);
+  const [corrections, setCorrections] = useState(null);
   const [openFindings, setOpenFindings] = useState(null);
   const [bridgeStats, setBridgeStats] = useState(null);
   const [loadError, setLoadError] = useState("");
@@ -1221,12 +1221,36 @@ export function Home() {
     return { nba, wnba, mixed };
   }, [sets, editions, playLeague]);
 
-  // Corrections ledger summary: the same raw-vs-corrected diff the Corrections
-  // page ledger shows, so the numbers here match it exactly
-  const corrections = useMemo(() => {
-    if (playsRaw.length === 0 || plays.length === 0) return null;
-    return summarizeLedger(buildCorrectionLedger(playsRaw, plays));
-  }, [playsRaw, plays]);
+  // Corrections ledger & open findings: audit.service is lazy-loaded once
+  // the browser is idle so it stays out of the entry bundle and off the
+  // initial render path.
+  useEffect(() => {
+    if (plays.length === 0) return undefined;
+    let cancelled = false;
+    const run = () => {
+      import("../services/audit.service")
+        .then(({ runDataAudits, buildCorrectionLedger, summarizeLedger }) => {
+          if (cancelled) return;
+          if (playsRaw.length > 0) {
+            setCorrections(summarizeLedger(buildCorrectionLedger(playsRaw, plays)));
+          }
+          const a = runDataAudits(plays);
+          setOpenFindings(
+            a.nameConflicts.length + a.profileConflicts.length + a.boundsFindings.length +
+            a.teamFindings.length + a.matchupFindings.length + a.seasonFindings.length + a.tagCount
+          );
+        })
+        .catch((e) => {
+          console.error("Home page audit pass failed:", e);
+        });
+    };
+    if (typeof window.requestIdleCallback === "function") {
+      const id = window.requestIdleCallback(run, { timeout: 1500 });
+      return () => { cancelled = true; window.cancelIdleCallback(id); };
+    }
+    const t = setTimeout(run, 150);
+    return () => { cancelled = true; clearTimeout(t); };
+  }, [plays, playsRaw]);
 
   // Franchises from the curated teams file, split by league
   const franchiseStats = useMemo(() => {
@@ -1277,23 +1301,6 @@ export function Home() {
     });
     return { nba: nba.size, wnba: wnba.size };
   }, [owned, plays]);
-
-  // Open findings: the full audit pass is heavy, so it runs after first paint
-  useEffect(() => {
-    if (plays.length === 0) return undefined;
-    const t = setTimeout(() => {
-      try {
-        const a = runDataAudits(plays);
-        setOpenFindings(
-          a.nameConflicts.length + a.profileConflicts.length + a.boundsFindings.length +
-          a.teamFindings.length + a.matchupFindings.length + a.seasonFindings.length + a.tagCount
-        );
-      } catch (e) {
-        console.error("Home page audit pass failed:", e);
-      }
-    }, 50);
-    return () => clearTimeout(t);
-  }, [plays]);
 
   // Moments on Flow EVM: one escrow read plus one RPC call, global facts
   // independent of the local database

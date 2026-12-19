@@ -19,8 +19,19 @@ const cache = new Map();      // address -> { username, dapper, parents: [{addre
 const inflight = new Map();   // address -> Promise
 let available = true;         // false once the host answers with no JSON
 let version = 0;
+let generation = 0;
 const listeners = new Set();
-const bump = () => { version += 1; listeners.forEach((fn) => fn(version)); };
+let bumpTimer = null;
+const bump = () => {
+  if (bumpTimer !== null) { clearTimeout(bumpTimer); bumpTimer = null; }
+  version += 1;
+  listeners.forEach((fn) => fn(version));
+};
+// Coalesce bursts of resolved lookups into one re-render pass per 50ms
+const scheduleBump = () => {
+  if (bumpTimer !== null) return;
+  bumpTimer = setTimeout(() => { bumpTimer = null; bump(); }, 50);
+};
 // The host answered 401: names are for signed-in readers here. Nothing is
 // cached for gated answers, so a sign-in can ask again (resetLookups).
 let gated = false;
@@ -42,9 +53,11 @@ let retryTimer = null;
 const RETRY = Symbol("retry");
 
 export function resetLookups() {
+  generation += 1;
   cache.clear();
   inflight.clear();
   queued.clear();
+  if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
   gated = open === false;
   available = true;
   retryAt = 0;
@@ -80,9 +93,11 @@ function pump() {
 }
 
 function start(a) {
+  const gen = generation;
   active += 1;
   const p = fetch(`/lookup/address/${a}`, { headers: { accept: "application/json" } })
     .then(async (res) => {
+      if (gen !== generation) return undefined;
       if (!(res.headers.get("content-type") || "").includes("application/json")) { available = false; return null; }
       if (res.status === 401) { gated = true; return undefined; }
       if (res.status === 404) return null;
@@ -94,16 +109,23 @@ function start(a) {
       return await res.json();
     })
     .catch(() => {
+      if (gen !== generation) return undefined;
       retryAt = Math.max(retryAt, Date.now() + 30000);
       return RETRY;
     })
     .then((rec) => {
       active -= 1;
+      // A response from before resetLookups() (e.g. a pre-sign-in 401) must
+      // never overwrite the fresh session's cache, queue, or gate state
+      if (gen !== generation) {
+        pump();
+        return null;
+      }
       inflight.delete(a);
       // undefined = gated: remembered as nothing, so a later sign-in retries
       if (rec === RETRY) queued.add(a);
       else if (rec !== undefined) cache.set(a, rec);
-      bump();
+      scheduleBump();
       pump();
       return rec === undefined || rec === RETRY ? null : rec;
     });
@@ -122,7 +144,8 @@ const norm = (address) => {
  */
 export function lookupAddress(address) {
   const a = norm(address);
-  if (!a) return Promise.resolve(null);
+  // Only 8-byte Flow addresses live in the lookup table (skip EVM addresses)
+  if (!a || !/^0x[0-9a-f]{16}$/.test(a)) return Promise.resolve(null);
   if (cache.has(a)) return Promise.resolve(cache.get(a));
   if (inflight.has(a)) return inflight.get(a);
   if (!available || gated || open === false) return Promise.resolve(null);

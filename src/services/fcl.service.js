@@ -83,8 +83,15 @@ export const SUBEDITION_NAMES = {
   24: "Illustrated"
 };
 
-// Cadence Address arguments want the bare hex, whatever prefix came in
-const stripHexPrefix = (address) => (address.startsWith("0x") ? address.slice(2) : address);
+// Cadence Address values are 8-byte hex (16 hex chars); validate strictly
+// before interpolating into script source so malformed or crafted URL
+// inputs fail locally instead of sending arbitrary Cadence to the node
+const stripHexPrefix = (address) => String(address || "").trim().toLowerCase().replace(/^0x/, "");
+const requireFlowAddress = (address) => {
+  const clean = stripHexPrefix(address);
+  if (!/^[0-9a-f]{16}$/.test(clean)) throw new Error(`Invalid Flow address: ${String(address || "").slice(0, 64)}`);
+  return clean;
+};
 
 /** Display name for a subedition id (0 = Standard). */
 export const subeditionLabel = (sub) =>
@@ -213,90 +220,6 @@ export async function fetchPlayBatch(playIDs) {
   return resp;
 }
 
-// 5. Get detailed info of a single set (Creation order, Play IDs, retired status, play mint sizes, and play metadata)
-export async function getSetDetails(setID) {
-  const resp = await query({
-    cadence: `
-      import TopShot from 0x${TOPSHOT_ADDRESS}
-      import TopShotIPFSResolver from 0x${IPFS_RESOLVER_ADDRESS}
-
-      access(all) struct Edition {
-        access(all) let playID: UInt32
-        access(all) let retired: Bool
-        access(all) let momentCount: UInt32
-        access(all) let playOrder: UInt32
-        access(all) let ipfsCIDs: {String: String}
-
-        init(playID: UInt32, retired: Bool, momentCount: UInt32, playOrder: UInt32, ipfsCIDs: {String: String}) {
-          self.playID = playID
-          self.retired = retired
-          self.momentCount = momentCount
-          self.playOrder = playOrder
-          self.ipfsCIDs = ipfsCIDs
-        }
-      }
-
-      access(all) struct MyPlay {
-        access(all) let playID: UInt32
-        access(all) let metadata: {String: String}
-
-        init(playID: UInt32, metadata: {String: String}) {
-          self.playID = playID
-          self.metadata = metadata
-        }
-      }
-
-      access(all) struct SetDetails {
-        access(all) let id: UInt32
-        access(all) let setName: String
-        access(all) let series: UInt32
-        access(all) let locked: Bool
-        access(all) let editions: [Edition]
-        access(all) let plays: [MyPlay]
-        access(all) let ipfsGateway: String
-
-        init(setID: UInt32) {
-          self.id = setID
-          self.setName = TopShot.getSetName(setID: setID) ?? ""
-          self.series = TopShot.getSetSeries(setID: setID) ?? 0
-          self.locked = TopShot.isSetLocked(setID: setID) ?? false
-          self.editions = []
-          self.plays = []
-          self.ipfsGateway = TopShotIPFSResolver.gateway
-          
-          if let setData = TopShot.getSetData(setID: setID) {
-            let playIDs = setData.getPlays()
-            var playOrder = UInt32(1)
-
-            let retiredEditions = setData.getRetired()
-            let numberMintedPerPlay = setData.getNumberMintedPerPlay()
-
-            for playID in playIDs {
-              let retired = retiredEditions[playID] ?? false
-              let momentCount = numberMintedPerPlay[playID] ?? 0
-              let cids = TopShotIPFSResolver.getCIDs(setID: setID, playID: playID, subeditionID: 0) ?? {}
-              
-              self.editions.append(Edition(playID: playID, retired: retired, momentCount: momentCount, playOrder: playOrder, ipfsCIDs: cids))
-              
-              if let md = TopShot.getPlayMetaData(playID: playID) {
-                self.plays.append(MyPlay(playID: playID, metadata: md))
-              }
-              
-              playOrder = playOrder + 1
-            }
-          }
-        }
-      }
-
-      access(all) fun main(setID: UInt32): SetDetails {
-        return SetDetails(setID: setID)
-      }
-    `,
-    args: (arg, t) => [arg(String(setID), t.UInt32)]
-  });
-  return resp;
-}
-
 // Lightweight mint-count query: numberMintedPerPlay and retired flags for a
 // batch of sets, without the IPFS resolver work getSetDetails does. Mint
 // counts keep changing while an edition is open, so the sync refreshes them
@@ -358,8 +281,7 @@ export async function getSetCIDs(setID, playIDs) {
 
 // 6. Get Account details: moment IDs, active listing IDs, and whether it has Market v3 capability
 export async function getAccountDetails(address) {
-  // Normalize address (remove 0x prefix if exists, fcl needs it with 0x inside cadence though)
-  const cleanAddr = stripHexPrefix(address);
+  const cleanAddr = requireFlowAddress(address);
   const resp = await query({
     cadence: `
       import TopShot from 0x${TOPSHOT_ADDRESS}
@@ -403,7 +325,7 @@ export async function getAccountDetails(address) {
 
 // 6b. Get every moment ID in an address's collection (IDs only, one call)
 export async function getCollectionIDs(address) {
-  const cleanAddr = stripHexPrefix(address);
+  const cleanAddr = requireFlowAddress(address);
   const resp = await query({
     cadence: `
       import TopShot from 0x${TOPSHOT_ADDRESS}
@@ -425,7 +347,7 @@ export async function getCollectionIDs(address) {
 // account context fetches whole collections.
 export async function getCollectionData(address, momentIDs) {
   if (!momentIDs || momentIDs.length === 0) return [];
-  const cleanAddr = stripHexPrefix(address);
+  const cleanAddr = requireFlowAddress(address);
   const resp = await query({
     cadence: `
       import TopShot from 0x${TOPSHOT_ADDRESS}
@@ -458,7 +380,7 @@ export async function getCollectionData(address, momentIDs) {
 // exposes; ids the owner does not expose are simply absent, so callers
 // can try other candidates.
 export async function getMomentsByOwner(address, momentIDs) {
-  const cleanAddr = stripHexPrefix(address);
+  const cleanAddr = requireFlowAddress(address);
   const resp = await query({
     cadence: `
       import TopShot from 0x${TOPSHOT_ADDRESS}
@@ -552,7 +474,7 @@ export async function getBridgeStats() {
 //   callers that want one.
 // getAuthAccount reads storage, so this is script-only (fine: it is one).
 export async function getAccountGraph(address) {
-  const cleanAddr = stripHexPrefix(address);
+  const cleanAddr = requireFlowAddress(address);
   const resp = await query({
     cadence: `
       import HybridCustody from 0xd8a7e05a7ac670c0
@@ -845,7 +767,7 @@ export async function getAccountMoments(address, momentIDs) {
 // page can sort its full ID list before paging, like the account page.
 export async function getSaleData(address, momentIDs, useV3) {
   if (!momentIDs || momentIDs.length === 0) return [];
-  const cleanAddr = stripHexPrefix(address);
+  const cleanAddr = requireFlowAddress(address);
   const collectionPath = useV3 ? "topshotSalev3Collection" : "topshotSaleCollection";
   const resp = await query({
     cadence: `
@@ -929,7 +851,7 @@ const OFFER_DETAILS_BODY = `
 `;
 
 export async function getOffersMadeBy(address) {
-  const cleanAddr = stripHexPrefix(address);
+  const cleanAddr = requireFlowAddress(address);
   let resp;
   try {
     resp = await query({

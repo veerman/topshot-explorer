@@ -116,11 +116,14 @@ export function openDB() {
           db.createObjectStore("sync_stats", { keyPath: "id" });
         }
 
-        // Store 6: teams - Key is TeamAtMomentNBAID (out-of-line keys, recreate if keyPath was present)
-        if (db.objectStoreNames.contains("teams")) {
+        // Store 6: teams - Key is TeamAtMomentNBAID (out-of-line keys; old
+        // schemas before v6 carried a keyPath, so recreate only on upgrade)
+        if (e.oldVersion < 6 && db.objectStoreNames.contains("teams")) {
           db.deleteObjectStore("teams");
         }
-        db.createObjectStore("teams");
+        if (!db.objectStoreNames.contains("teams")) {
+          db.createObjectStore("teams");
+        }
 
         // Store 7: account_collections - one record per browsed address:
         // { address, fetchedAt, moments: [[momentID, setID, playID, serial, subeditionID], ...] }
@@ -233,20 +236,21 @@ function getRecordsByKeyPrefix(storeName, prefix) {
   return getAllRecords(storeName, range);
 }
 
-// 4. Generic Put Single Record
+// 4. Generic Put Single Record (resolves true only once the transaction commits)
 export function putRecord(storeName, value) {
   return getDB().then((db) => {
     return new Promise((resolve) => {
       try {
         const tx = db.transaction(storeName, "readwrite");
         const store = tx.objectStore(storeName);
-        const req = store.put(value);
-        req.onsuccess = () => resolve(req.result);
-        req.onerror = () => resolve(null);
+        store.put(value);
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => resolve(false);
+        tx.onabort = () => resolve(false);
       } catch (err) {
         console.warn(`IndexedDB putRecord error for store "${storeName}":`, err);
         resetSharedConnection();
-        resolve(null);
+        resolve(false);
       }
     });
   });
@@ -360,7 +364,7 @@ export function saveSyncStatsDB(stats) {
     id: "current_stats",
     ...stats,
     lastSyncTime: new Date().toISOString()
-  });
+  }).then(mustLand("sync_stats"));
 }
 
 export function getSyncStatsDB() {
@@ -369,7 +373,6 @@ export function getSyncStatsDB() {
 
 // 11. Clear Data Wipes
 export function clearStoresDB(stores) {
-  clearAllDBCaches();
   return getDB().then((db) => {
     return new Promise((resolve) => {
       try {
@@ -383,7 +386,11 @@ export function clearStoresDB(stores) {
           }
         });
 
-        tx.oncomplete = () => resolve(true);
+        tx.oncomplete = () => {
+          // Invalidate RAM caches only after the wipe actually commits
+          clearAllDBCaches();
+          resolve(true);
+        };
         tx.onerror = () => resolve(false);
         tx.onabort = () => resolve(false);
       } catch (err) {

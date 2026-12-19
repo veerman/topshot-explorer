@@ -37,7 +37,7 @@
 // Idempotent: existing output files are skipped; rerun after topping up
 // the mirror or the seed to fill gaps.
 
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
+import { readFileSync, existsSync, mkdirSync } from "node:fs";
 import { join, isAbsolute } from "node:path";
 import {
   ROOT, findCachedImage, loadBorderLookup,
@@ -45,6 +45,7 @@ import {
 } from "./lib/hero-split.mjs";
 import { flag, opt, num } from "./lib/args.mjs";
 import { seedFacts } from "./lib/seed-facts.mjs";
+import { writeJsonAtomic } from "./lib/json-file.mjs";
 
 const ONLY_SET = opt("--set", null);
 const LIMIT = num("--limit", Infinity) || Infinity;
@@ -271,7 +272,7 @@ for (const p of plan) {
 }
 manifest.failures = failures;
 manifest.noCubeHero = noCubeHero;
-writeFileSync(manifestPath, JSON.stringify(manifest, null, 1));
+writeJsonAtomic(manifestPath, manifest, { space: 1 });
 
 console.log(`\nfinished: ${done} extracted, ${skipped} already present, ${failed} failed, ${teamVaries} single-art sets flagged team-varying`);
 if (noCubeHero.length) console.log(`unusable (all heroes are raw photos): ${noCubeHero.map((s) => `${s.setID} ${s.setName}`).join("; ")}`);

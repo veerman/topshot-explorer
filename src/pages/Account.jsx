@@ -250,7 +250,11 @@ export function Account() {
   // so cached rows never go stale; only new IDs hit the chain, and the
   // merged result is saved back for the context to reuse).
   const forceLockRefresh = useRef(false);
+  const summarySeqRef = useRef(0);
+  const pageSeqRef = useRef(0);
   const loadAccountSummary = useCallback(async (forceRefresh = false) => {
+    const seq = ++summarySeqRef.current;
+    const isStale = () => seq !== summarySeqRef.current;
     setLoading(true);
     setError(null);
     try {
@@ -258,9 +262,12 @@ export function Account() {
       // bridge's ERC721 says it holds is the whole collection
       const evm = isEvmAddress(address);
       const summary = evm ? { momentIDs: [], saleMomentIDs: [] } : await getAccountDetails(address);
+      if (isStale()) return;
       const g = evm ? null : await getAccountGraph(address).catch((e) => { console.warn("account graph unavailable:", e); return null; });
+      if (isStale()) return;
       setGraph(g);
       const evmList = await getEvmCollectionIDsAll(evm ? [address] : evmAddressesOf(g)).catch((e) => { console.warn("EVM collection unavailable:", e); return []; });
+      if (isStale()) return;
       setEvmSet(new Set(evmList));
       // The strict check matters: the button's click event lands here too
       if (forceRefresh === true) {
@@ -269,17 +276,21 @@ export function Account() {
         clearLockCache(address);
         setLockMap(null);
       }
-      const { tuples, sortedIDs, saleIds } = await buildCollectionIndex(address, summary, setKeyProgress, evmList);
+      const { tuples, sortedIDs, saleIds } = await buildCollectionIndex(address, summary, (p) => { if (!isStale()) setKeyProgress(p); }, evmList);
+      if (isStale()) return;
       setSaleSet(new Set(saleIds));
       setAllMomentIDs(sortedIDs);
       setCollectionTuples(tuples);
       setCurrentPage(1); // reset to page 1
     } catch (err) {
+      if (isStale()) return;
       console.error("Error fetching account summary:", err);
       setError(`Failed to retrieve account details for ${formattedAddress}. Ensure the address is valid and has a TopShot collection initialized.`);
     } finally {
-      setLoading(false);
-      setKeyProgress(null);
+      if (!isStale()) {
+        setLoading(false);
+        setKeyProgress(null);
+      }
     }
   }, [address, formattedAddress, setCurrentPage]);
 
@@ -291,6 +302,7 @@ export function Account() {
 
   // Load detailed moment metadata for current page
   const loadPageMoments = useCallback(async (page, idsList) => {
+    const seq = ++pageSeqRef.current;
     if (idsList.length === 0) {
       setMoments([]);
       return;
@@ -303,11 +315,13 @@ export function Account() {
       const pageIDs = idsList.slice(startIndex, endIndex);
       
       const details = await getAccountMoments(address, pageIDs);
+      if (seq !== pageSeqRef.current) return;
       setMoments(compileMomentMetadata(details));
     } catch (err) {
+      if (seq !== pageSeqRef.current) return;
       console.error("Failed to load moments metadata:", err);
     } finally {
-      setMomentsLoading(false);
+      if (seq === pageSeqRef.current) setMomentsLoading(false);
     }
   }, [address, pageSize]);
 

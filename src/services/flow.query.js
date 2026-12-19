@@ -27,47 +27,62 @@ export const t = {
 const arg = (value, type) => type.asArgument(value);
 
 // UTF-8 base64 both ways, as FCL's Buffer does (play names carry accents)
-const toBase64 = (str) => {
+export const toBase64 = (str) => {
   const bytes = new TextEncoder().encode(str);
   let bin = "";
   for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
   return btoa(bin);
 };
-const fromBase64 = (b64) => {
+export const fromBase64 = (b64) => {
   const bin = atob(b64);
   const bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
   return new TextDecoder().decode(bytes);
 };
 
-// FCL's default decoders (@onflow/sdk), synchronously
-const IMPLICIT = new Set([
+// FCL's default decoders (@onflow/sdk), synchronously. Pass { numericInts: true }
+// for event payloads that want safe integers coerced to Number.
+const INT_TYPES = new Set([
   "UInt", "Int", "UInt8", "Int8", "UInt16", "Int16", "UInt32", "Int32", "UInt64", "Int64",
-  "UInt128", "Int128", "UInt256", "Int256", "Word8", "Word16", "Word32", "Word64", "Word128", "Word256",
+  "UInt128", "Int128", "UInt256", "Int256", "Word8", "Word16", "Word32", "Word64", "Word128", "Word256"
+]);
+const IMPLICIT = new Set([
+  ...INT_TYPES,
   "UFix64", "Fix64", "UFix128", "Fix128", "String", "Character", "Bool", "Address", "Reference", "Path", "Capability"
 ]);
-const COMPOSITE = new Set(["Event", "Resource", "Struct", "Enum"]);
-export function decodeCadence(v) {
+const COMPOSITE = new Set(["Event", "Resource", "Struct", "Enum", "Contract"]);
+export function decodeCadence(v, opts = {}) {
+  if (v === null || v === undefined || typeof v !== "object") return v ?? null;
+  if (v.type === "Bool") return v.value === true || v.value === "true";
+  if (opts.numericInts && INT_TYPES.has(v.type)) {
+    const n = Number(v.value);
+    return Number.isSafeInteger(n) ? n : v.value;
+  }
   if (IMPLICIT.has(v.type)) return v.value;
   if (v.type === "Void") return null;
-  if (v.type === "Optional") return v.value ? decodeCadence(v.value) : null;
-  if (v.type === "Array") return v.value.map(decodeCadence);
+  if (v.type === "Optional") return v.value !== null && v.value !== undefined ? decodeCadence(v.value, opts) : null;
+  if (v.type === "Array") return (v.value || []).map((x) => decodeCadence(x, opts));
   if (v.type === "Dictionary") {
     const out = {};
-    v.value.forEach((kv) => { out[decodeCadence(kv.key)] = decodeCadence(kv.value); });
+    (v.value || []).forEach((kv) => { out[String(decodeCadence(kv.key, opts))] = decodeCadence(kv.value, opts); });
     return out;
   }
   if (COMPOSITE.has(v.type)) {
     const out = {};
-    v.value.fields.forEach((f) => { out[f.name] = decodeCadence(f.value); });
+    ((v.value && v.value.fields) || []).forEach((f) => { out[f.name] = decodeCadence(f.value, opts); });
     return out;
   }
-  if (v.type === "Type") return v.value.staticType;
+  if (v.type === "Type") {
+    const st = v.value && v.value.staticType;
+    if (opts.numericInts) return typeof st === "string" ? st : (st && st.typeID) || null;
+    return st;
+  }
   if (v.type === "InclusiveRange") {
     const out = {};
-    ["start", "end", "step"].forEach((k) => { if (k in v.value) out[k] = decodeCadence(v.value[k]); });
+    ["start", "end", "step"].forEach((k) => { if (k in v.value) out[k] = decodeCadence(v.value[k], opts); });
     return out;
   }
+  if (opts.numericInts) return v.value !== undefined ? v.value : v;
   throw new Error(`Undefined Decoder Error: ${v.type}`);
 }
 

@@ -229,8 +229,12 @@ const authRoutes = async (url, request, env) => {
     return ch ? json(200, ch) : json(400, { error: "not a Flow address" });
   }
   if (path === "/auth/verify" && request.method === "POST") {
+    if (Number(request.headers.get("content-length")) > 16384) return json(413, { error: "request body too large" });
+    let raw;
+    try { raw = await request.text(); } catch { return json(400, { error: "expected JSON" }); }
+    if (raw.length > 16384) return json(413, { error: "request body too large" });
     let body;
-    try { body = await request.json(); } catch { return json(400, { error: "expected JSON" }); }
+    try { body = JSON.parse(raw); } catch { return json(400, { error: "expected JSON" }); }
     // Each attempt runs a script on the access node, so attempts are
     // limited per client; a real wallet needs one or two
     if (await overLimit(env.ABUSE_LIMIT, `verify:${clientKey(request)}`)) return tooMany("sign-in attempts");
@@ -324,9 +328,13 @@ const lookupAddress = async (url, request, env, ctx) => {
   const cacheKey = new Request(`${url.origin}/__lookup-cache/address/${address}`);
   const cached = await cache.match(cacheKey);
   if (cached) {
-    const res = new Response(cached.body, cached);
-    res.headers.set("x-lookup-cache", "HIT");
-    return res;
+    // The edge cache holds a public copy behind this auth gate; the
+    // client-facing response must never be publicly cached or kept past
+    // sign-out / deny-list changes.
+    return new Response(cached.body, {
+      status: cached.status,
+      headers: { "content-type": "application/json", "cache-control": "private, no-store", "x-lookup-cache": "HIT" }
+    });
   }
   // Counted per client and per signed-in wallet: a limit per IP alone let
   // one wallet behind many addresses read the table at many times the rate
@@ -342,8 +350,9 @@ const lookupAddress = async (url, request, env, ctx) => {
     const related = [...new Set([...parents, ...children])];
     const names = new Map();
     if (related.length > 0) {
-      const marks = related.map((_, i) => `?${i + 1}`).join(",");
-      const r = await env.LOOKUP_DB.prepare(`SELECT address, username FROM lookup WHERE address IN (${marks})`).bind(...related).all();
+      // Single JSON-array parameter avoids D1's 100-bound-parameter cap on
+      // accounts with more than 100 linked HybridCustody children/parents
+      const r = await env.LOOKUP_DB.prepare("SELECT address, username FROM lookup WHERE address IN (SELECT value FROM json_each(?1))").bind(JSON.stringify(related)).all();
       (r.results || []).forEach((x) => names.set(x.address, x.username || null));
     }
     const withName = (a) => ({ address: `0x${a}`, username: names.get(a) || null });
@@ -359,11 +368,16 @@ const lookupAddress = async (url, request, env, ctx) => {
   }
   const ttl = status === 200 ? LOOKUP_HIT_TTL_ADDR : LOOKUP_MISS_TTL_ADDR;
   ctx.waitUntil(cache.put(cacheKey, json(status, body, { "cache-control": `public, max-age=${ttl}` })));
-  return json(status, body, { "cache-control": `public, max-age=${ttl}`, "x-lookup-cache": "MISS" });
+  return json(status, body, { "cache-control": "private, no-store", "x-lookup-cache": "MISS" });
 };
 
 const lookupUsername = async (url, request, env, ctx) => {
-  const name = decodeURIComponent(url.pathname.slice("/lookup/user/".length)).trim().replace(/^@/, "");
+  let name;
+  try {
+    name = decodeURIComponent(url.pathname.slice("/lookup/user/".length)).trim().replace(/^@/, "");
+  } catch {
+    return json(400, { error: "not a Top Shot username" });
+  }
 
   // Keyed by the name AS TYPED: the profile page is case sensitive
   // (Libruary resolves, libruary does not), so a lowercased key would let
@@ -421,6 +435,12 @@ async function foldOffers(env) {
   if (from > tip) { console.log(`offers fold: nothing new past ${state.height}`); return; }
   const to = Math.min(tip, from + FOLD_MAX_WINDOWS * MAX_EVENT_SPAN - 1);
   const r = await foldEvents(book, state, from, to, { concurrency: FOLD_CONCURRENCY });
+  // A lagging access node can return zero blocks past state.height; skip
+  // rewriting all four R2 objects when nothing advanced.
+  if (r.height <= Number(state.height)) {
+    console.log(`offers fold: no progress past ${state.height} (node behind tip ${tip})`);
+    return;
+  }
   // As far as the fold really read, which a lagging access node can cut
   // short of `to`; the rest is read by the next run
   state.height = r.height;
@@ -456,12 +476,20 @@ const ROUTES = [
   { prefix: "/lookup/address/", method: "GET", name: "address lookup", run: lookupAddress, failed: () => json(502, { error: "lookup failed" }) }
 ];
 
+// Alias domains redirect to the canonical apex so visitors share one edge
+// cache, one IndexedDB catalogue, and one host-only session cookie
+const CANONICAL_ORIGIN = "https://topshotexplorer.com";
+const REDIRECT_HOSTS = new Set(["www.topshotexplorer.com", "v2.topshotexplorer.com"]);
+
 export default {
   async scheduled(event, env, ctx) {
     ctx.waitUntil(foldOffers(env).catch((err) => console.error("offers fold failed:", err)));
   },
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
+    if (REDIRECT_HOSTS.has(url.hostname)) {
+      return Response.redirect(`${CANONICAL_ORIGIN}${url.pathname}${url.search}`, 301);
+    }
     const route = ROUTES.find((r) => url.pathname.startsWith(r.prefix) && (!r.method || r.method === request.method));
     if (!route) return env.ASSETS.fetch(request);
     try {

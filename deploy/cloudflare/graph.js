@@ -7,6 +7,9 @@
 // takes a Dapper wallet or a wallet that is a parent of one.
 // Web-standard fetch only, so it runs in the Worker and in Node.
 
+import { toBase64, fromBase64, decodeCadence } from "../../src/services/flow.query.js";
+export { decodeCadence };
+
 const GRAPH_CADENCE = (address) => `
 import HybridCustody from 0xd8a7e05a7ac670c0
 
@@ -44,31 +47,6 @@ access(all) fun main(): {String: AnyStruct} {
   return { "self": profile(address), "parents": ps, "children": cs }
 }`;
 
-const b64 = (s) => btoa(unescape(encodeURIComponent(s)));
-const fromB64 = (s) => decodeURIComponent(escape(atob(s)));
-
-/** JSON-Cadence to plain values, enough for the shapes the graph returns */
-export function decodeCadence(v) {
-  if (v === null || v === undefined || typeof v !== "object") return v;
-  switch (v.type) {
-    case "Optional": return v.value === null || v.value === undefined ? null : decodeCadence(v.value);
-    case "Array": return (v.value || []).map(decodeCadence);
-    case "Dictionary": {
-      const out = {};
-      for (const e of v.value || []) out[String(decodeCadence(e.key))] = decodeCadence(e.value);
-      return out;
-    }
-    case "Struct": case "Resource": case "Event": case "Contract": case "Enum": {
-      const out = {};
-      for (const f of (v.value && v.value.fields) || []) out[f.name] = decodeCadence(f.value);
-      return out;
-    }
-    case "Bool": return Boolean(v.value);
-    case "Address": case "String": return String(v.value);
-    default: return v.value !== undefined ? v.value : v;
-  }
-}
-
 const prof = (x) => ({ address: String(x.address).toLowerCase(), dapper: Boolean(x.dapper) });
 
 /**
@@ -80,10 +58,10 @@ export async function fetchAccountGraph(restBase, address, fetchImpl = fetch) {
   if (!/^0x[0-9a-f]{16}$/.test(a)) throw new Error("not a Flow address");
   const res = await fetchImpl(`${restBase}/v1/scripts?block_height=sealed`, {
     method: "POST", headers: { "content-type": "application/json" },
-    body: JSON.stringify({ script: b64(GRAPH_CADENCE(a)), arguments: [] })
+    body: JSON.stringify({ script: toBase64(GRAPH_CADENCE(a)), arguments: [] })
   });
   if (!res.ok) throw new Error(`account graph ${res.status}: ${(await res.text()).slice(0, 200)}`);
-  const decoded = decodeCadence(JSON.parse(fromB64(JSON.parse(await res.text()))));
+  const decoded = decodeCadence(JSON.parse(fromBase64(JSON.parse(await res.text()))));
   const me = prof(decoded.self || { address: a, dapper: false });
   return { ...me, parents: (decoded.parents || []).map(prof), children: (decoded.children || []).map(prof) };
 }

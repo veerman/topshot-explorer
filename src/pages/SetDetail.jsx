@@ -10,7 +10,7 @@ import {
   isMismintPlay,
   formatCoveragePct
 } from "../services/ipfs.analysis";
-import { getSubeditions as getSubeditionsService, getSetDetails } from "../services/fcl.service";
+import { getSubeditions as getSubeditionsService, getSetsOverview, getMintCounts, getSetCIDs, fetchPlayBatch } from "../services/fcl.service";
 import { supplyOf, otherSupplyOf, supplyLabel, isRemainingSupply } from "../services/supply.service";
 import { Supply, SupplyWord } from "../components/Supply";
 import { applySetOverrides, applyPlayOverrides, applyEditionOverrides, buildTsdIndex, buildMintClock, getCalculatedPlayTags, editionTags, withTags } from "../services/overrides.service";
@@ -20,7 +20,6 @@ import { harmonizePlayerProfiles } from "../services/relationship.service";
 import { DataTable } from "../components/DataTable";
 import { MediaOverlay } from "../components/MediaOverlay";
 import { MediaStack } from "../components/MediaStack";
-import { mapSetDetailsToRecords } from "../services/sync.coordinator";
 import { useSyncStatus, useReloadOnSyncComplete } from "../hooks/useSyncStatus";
 import { useLoad } from "../hooks/useLoad";
 import { LoadError } from "../components/LoadError";
@@ -168,21 +167,40 @@ export function SetDetail() {
         ]);
         loaded = { meta, editions: dbSetEditions, ipfs: dbSetIPFS, plays: harmonizePlayerProfiles(dbPlays) };
       } else {
-        // Fallback: set missing locally (e.g. brand new on-chain), query
-        // live. The response maps through the sync coordinator's own
-        // record mapper; edition overrides applied here because this data
-        // bypasses the DB read path that normally applies them.
-        const onChainData = await getSetDetails(Number(setID));
-        if (onChainData) {
+        // Fallback: set missing locally (e.g. brand new on-chain or before
+        // first sync finishes), query live using the lightweight scripts so
+        // oversized sets (27 and 52) never blow the computation limit.
+        const targetID = Number(setID);
+        const overview = await getSetsOverview();
+        const rawSet = (overview || []).find((s) => Number(s.id) === targetID);
+        if (rawSet) {
+          const playIDs = (rawSet.playIDs || []).map(Number);
+          const counts = (await getMintCounts([targetID]))[targetID] || {};
+          const cidsByPlay = {};
+          for (let i = 0; i < playIDs.length; i += 150) {
+            Object.assign(cidsByPlay, (await getSetCIDs(targetID, playIDs.slice(i, i + 150))) || {});
+          }
+          const fetchedPlays = [];
+          for (let i = 0; i < playIDs.length; i += 200) {
+            fetchedPlays.push(...await fetchPlayBatch(playIDs.slice(i, i + 200)));
+          }
           const liveMeta = applySetOverrides({
-            id: onChainData.id,
-            setName: onChainData.setName,
-            series: onChainData.series,
-            locked: onChainData.locked,
-            playIDs: onChainData.editions.map(ed => ed.playID)
+            id: targetID,
+            setName: rawSet.setName,
+            series: rawSet.series,
+            locked: rawSet.locked,
+            playIDs
           });
-          const { editions: rawEditions, ipfsRecords: ipfsData } = mapSetDetailsToRecords(onChainData);
-          const playsData = onChainData.plays.map(p => applyPlayOverrides({ playID: p.playID, ...p.metadata }));
+          const rawEditions = playIDs.map((pid, idx) => {
+            const mc = counts[pid] || { minted: 0, retired: false };
+            return { id: `${targetID}_${pid}`, setID: targetID, playID: pid, momentCount: mc.minted, retired: mc.retired, playOrder: idx + 1 };
+          });
+          const ipfsData = playIDs
+            .filter((pid) => cidsByPlay[pid] && Object.keys(cidsByPlay[pid]).length > 0)
+            .map((pid) => ({ id: `${targetID}_${pid}`, setID: targetID, playID: pid, cids: cidsByPlay[pid] }));
+          const playsData = fetchedPlays
+            .filter((p) => p && p.metadata)
+            .map((p) => applyPlayOverrides({ playID: Number(p.playID), ...p.metadata }));
           loaded = {
             meta: liveMeta,
             editions: rawEditions.map(applyEditionOverrides),
@@ -750,7 +768,7 @@ export function SetDetail() {
     });
 
     return records;
-  }, [editions, ipfsByPlay, subeditions, hasSubeditions, associatedSubIDs, playByID, tsdIndex, mintClock, setID, collapseSubeditions, expandedPlays, ipfsMedia, owned, accountMode, pctMode, setMeta?.series, runtimeSilhouettes]);
+  }, [editions, ipfsByPlay, subeditions, hasSubeditions, associatedSubIDs, playByID, tsdIndex, mintClock, setID, collapseSubeditions, expandedPlays, togglePlay, ipfsMedia, owned, accountMode, pctMode, setMeta?.series, runtimeSilhouettes]);
 
   // Editions missing at least one core file (a dead CID counts as
   // missing, same as the coverage bars); parallels carry no counts and

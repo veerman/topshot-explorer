@@ -61,7 +61,10 @@ export function parseLegacyInput(input) {
     else if (s.startsWith("/")) url = new URL(s, "https://nbatopshot.com");
     else url = new URL(`https://${s}`);
   } catch { return null; }
-  const path = decodeURIComponent(url.pathname).replace(/\/+$/, "");
+  let path;
+  try {
+    path = decodeURIComponent(url.pathname).replace(/\/+$/, "");
+  } catch { return null; }
   return { path, params: url.searchParams, host: url.host };
 }
 
@@ -98,7 +101,11 @@ export function resolveLegacy(parsed, maps) {
     const key = maps.editionByAtlasID.get(n);
     out.found.push({ id: String(n), kind: key ? "atlas edition" : "unknown", flowID: key || null });
     if (key) { out.target = `/editions/${key}`; out.targetLabel = `Edition ${key}`; }
-    else out.note = `Edition ${n} is not in the Atlas catalogue we hold (numbers run to ${Math.max(...maps.editionByAtlasID.keys())}).`;
+    else {
+      let maxId = 0;
+      for (const k of maps.editionByAtlasID.keys()) if (k > maxId) maxId = k;
+      out.note = `Edition ${n} is not in the Atlas catalogue we hold (numbers run to ${maxId}).`;
+    }
     return out;
   }
 

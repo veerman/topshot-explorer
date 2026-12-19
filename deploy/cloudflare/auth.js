@@ -15,10 +15,12 @@
 // Sessions are HMAC-signed JSON, 30 days, and carry only the address plus
 // a flags field; a denied address gets a session like any other, flagged.
 
+import { toBase64, fromBase64 } from "../../src/services/flow.query.js";
+
 const enc = new TextEncoder();
 const b64url = (bytes) => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 const fromB64url = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
-const b64 = (s) => btoa(unescape(encodeURIComponent(s)));
+const b64 = toBase64;
 const utf8 = (bytes) => new TextDecoder().decode(bytes);
 
 export const SESSION_COOKIE = "ts_session";
@@ -93,15 +95,23 @@ const encodeArg = (v) => b64(JSON.stringify(v));
  * signUserMessage, are the address's own for the hex message. Signatures
  * are [{ addr, keyId, signature }]; any from another address are ignored.
  */
+export const MAX_SIGNATURES = 20;
+
 export async function verifyUserSignatures(restBase, address, messageHex, signatures, fetchImpl = fetch) {
-  const own = (signatures || []).filter((s) => s && normAddress(s.addr) === address && /^[0-9a-f]+$/i.test(String(s.signature || "")));
+  if (!Array.isArray(signatures) || signatures.length === 0 || signatures.length > MAX_SIGNATURES) return false;
+  const own = signatures.filter((s) => {
+    if (!s || normAddress(s.addr) !== address) return false;
+    const keyId = Number(s.keyId);
+    if (!Number.isInteger(keyId) || keyId < 0) return false;
+    return /^[0-9a-f]+$/i.test(String(s.signature || ""));
+  });
   if (own.length === 0) return false;
   const body = {
     script: b64(VERIFY_SCRIPT),
     arguments: [
       encodeArg(cadence("Address", address)),
       encodeArg(cadence("String", messageHex)),
-      encodeArg(cadence("Array", own.map((s) => cadence("Int", String(Number(s.keyId))))) ),
+      encodeArg(cadence("Array", own.map((s) => cadence("Int", String(Number(s.keyId)))))),
       encodeArg(cadence("Array", own.map((s) => cadence("String", String(s.signature)))))
     ]
   };
@@ -111,7 +121,7 @@ export async function verifyUserSignatures(restBase, address, messageHex, signat
   if (!res.ok) throw new Error(`verify script ${res.status}: ${(await res.text()).slice(0, 200)}`);
   // The result is a JSON string holding base64 JSON-Cadence: {"type":"Bool","value":true}
   const raw = JSON.parse(await res.text());
-  const decoded = JSON.parse(utf8(Uint8Array.from(atob(String(raw)), (c) => c.charCodeAt(0))));
+  const decoded = JSON.parse(fromBase64(String(raw)));
   return decoded && decoded.type === "Bool" && decoded.value === true;
 }
 
@@ -157,7 +167,8 @@ export async function readSession(secret, token, now = Date.now()) {
 
 export const cookieValue = (cookieHeader, name) => {
   const m = String(cookieHeader || "").match(new RegExp(`(?:^|;\\s*)${name}=([^;]*)`));
-  return m ? decodeURIComponent(m[1]) : null;
+  if (!m) return null;
+  try { return decodeURIComponent(m[1]); } catch { return null; }
 };
 
 export const sessionCookie = (token, secure, maxAge = SESSION_TTL_S) =>

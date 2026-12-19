@@ -38,6 +38,7 @@ let state = {
 
   status: "idle", // idle | loading | ready | error
   moments: null, // [[momentID, setID, playID, serial, subeditionID], ...]
+  index: null, // shared lookup maps over moments + linkedMoments (computed once)
   fetchedAt: null,
   progress: 0,
   error: null
@@ -61,9 +62,61 @@ function mergeLinked(linked) {
   return parts.length > 0 ? parts.flat() : null;
 }
 
+// Shared collection index: built once whenever primary or linked moments
+// change, instead of once per useAccountCollection() consumer (Navbar + page).
+let indexedAddress = null;
+let indexedPrimary = null;
+let indexedLinked = null;
+let cachedIndex = null;
+function computeCollectionIndex(address, primaryMoments, linkedMoments) {
+  if (!address || !Array.isArray(primaryMoments)) {
+    indexedAddress = address;
+    indexedPrimary = primaryMoments;
+    indexedLinked = linkedMoments;
+    cachedIndex = null;
+    return null;
+  }
+  if (address === indexedAddress && primaryMoments === indexedPrimary && linkedMoments === indexedLinked) {
+    return cachedIndex;
+  }
+  const all = linkedMoments ? primaryMoments.concat(linkedMoments) : primaryMoments;
+  const byPlay = new Map();
+  const byEdition = new Map();
+  const bySet = new Map();
+  const serials = new Map();
+  const ids = new Map();
+  let evmCount = 0;
+  for (let i = 0; i < all.length; i++) {
+    const [momentID, setID, playID, serial, sub, evm] = all[i];
+    if (evm === 1) evmCount++;
+    byPlay.set(playID, (byPlay.get(playID) || 0) + 1);
+    const edKey = `${setID}_${playID}`;
+    byEdition.set(edKey, (byEdition.get(edKey) || 0) + 1);
+    let s = bySet.get(setID);
+    if (!s) bySet.set(setID, (s = { count: 0, editions: new Set() }));
+    s.count++;
+    s.editions.add(playID);
+    const subKey = `${edKey}_${sub}`;
+    let list = serials.get(subKey);
+    if (!list) serials.set(subKey, (list = []));
+    list.push(serial);
+    let idList = ids.get(subKey);
+    if (!idList) ids.set(subKey, (idList = []));
+    idList.push(Number(momentID));
+  }
+  indexedAddress = address;
+  indexedPrimary = primaryMoments;
+  indexedLinked = linkedMoments;
+  cachedIndex = { total: all.length, evmCount, byPlay, byEdition, bySet, serials, ids };
+  return cachedIndex;
+}
+
 function update(patch) {
   const linkedMoments = patch.linked ? mergeLinked(patch.linked) : state.linkedMoments;
-  state = { ...state, ...patch, linkedMoments };
+  const nextAddress = "address" in patch ? patch.address : state.address;
+  const nextMoments = "moments" in patch ? patch.moments : state.moments;
+  const index = computeCollectionIndex(nextAddress, nextMoments, linkedMoments);
+  state = { ...state, ...patch, linkedMoments, index };
   notify();
 }
 
@@ -121,8 +174,15 @@ export function subscribeRecentAddresses(listener) {
 // Usernames the box has resolved, by address, so the menu and the recent
 // list can say "@name" beside an address. Only username and address are
 // kept, with the date they were looked up (a username can change).
+// Cached in memory so hot render loops (Live, Offers) never parse
+// localStorage on every row.
 const NAMES_KEY = "topshot_usernames";
-const readNames = () => { try { return JSON.parse(localStorage.getItem(NAMES_KEY) || "{}") || {}; } catch { return {}; } };
+let namesCache = null;
+const readNames = () => {
+  if (namesCache !== null) return namesCache;
+  try { namesCache = JSON.parse(localStorage.getItem(NAMES_KEY) || "{}") || {}; } catch { namesCache = {}; }
+  return namesCache;
+};
 export function rememberUsername(address, username, fetchedAt) {
   const addr = normalizeAddress(address);
   if (!addr || !username) return;

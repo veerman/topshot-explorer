@@ -2,7 +2,7 @@ import { defineConfig } from 'vite'
 import preact from '@preact/preset-vite'
 import { readFileSync, readdirSync, existsSync, statSync, createReadStream } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { join } from 'node:path'
+import { join, sep } from 'node:path'
 import { createHash } from 'node:crypto'
 import { lookupUser } from './deploy/cloudflare/lookup.js'
 import {
@@ -22,6 +22,7 @@ const readJsonBody = (req) => new Promise((resolve) => {
   req.on('data', (c) => { raw += c })
   req.on('end', () => { try { resolve(JSON.parse(raw || 'null')) } catch { resolve(null) } })
 })
+const safeDecode = (s) => { try { return decodeURIComponent(s) } catch { return null } }
 const devSession = (req) => readSession(DEV_SESSION_SECRET, cookieValue(req.headers.cookie, SESSION_COOKIE))
 
 // The Early Adopters wall in dev: same wall.js as the Worker over a local
@@ -155,7 +156,8 @@ const serveDerivedAssets = () => {
     name: 'serve-derived-assets',
     configureServer(server) {
       server.middlewares.use('/assets', (req, res, next) => {
-        const url = decodeURIComponent((req.url || '/').split('?')[0])
+        const url = safeDecode((req.url || '/').split('?')[0])
+        if (url === null) { res.statusCode = 400; res.end('bad path'); return }
         if (url === '/manifest.json') {
           // Same shape media-sync.mjs uploads to the bucket: setArt maps
           // each set to its cover square (files[0] in the extractor index)
@@ -175,7 +177,7 @@ const serveDerivedAssets = () => {
           return
         }
         const file = join(root, url)
-        if (!file.startsWith(root) || !existsSync(file) || !statSync(file).isFile()) return next()
+        if (!file.startsWith(root + sep) || !existsSync(file) || !statSync(file).isFile()) return next()
         res.setHeader('content-type', file.endsWith('.png') ? 'image/png' : file.endsWith('.jpg') ? 'image/jpeg' : 'application/octet-stream')
         createReadStream(file).pipe(res)
       })
@@ -202,7 +204,8 @@ const serveAddressLookup = () => ({
       return db
     }
     server.middlewares.use('/lookup/address', async (req, res) => {
-      const raw = decodeURIComponent((req.url || '/').slice(1).split('?')[0]).trim().toLowerCase().replace(/^0x/, '')
+      const decoded = safeDecode((req.url || '/').slice(1).split('?')[0])
+      const raw = decoded ? decoded.trim().toLowerCase().replace(/^0x/, '') : ''
       res.setHeader('content-type', 'application/json')
       res.setHeader('cache-control', 'no-store')
       // Same gate as the Worker: names are for signed-in readers
@@ -223,7 +226,13 @@ const serveUserLookup = () => ({
   name: 'serve-user-lookup',
   configureServer(server) {
     server.middlewares.use('/lookup/user', async (req, res) => {
-      const name = decodeURIComponent((req.url || '/').slice(1).split('?')[0])
+      const name = safeDecode((req.url || '/').slice(1).split('?')[0])
+      if (name === null) {
+        res.statusCode = 400
+        res.setHeader('content-type', 'application/json')
+        res.end(JSON.stringify({ error: 'not a Top Shot username' }))
+        return
+      }
       const { status, body } = await lookupUser(name)
       res.statusCode = status
       res.setHeader('content-type', 'application/json')

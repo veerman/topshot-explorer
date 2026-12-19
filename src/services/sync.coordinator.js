@@ -1,7 +1,6 @@
 ﻿import {
   getTopshotStats,
   getSetsOverview,
-  getSetDetails,
   getMintCounts,
   getSetCIDs,
   fetchPlayBatch
@@ -31,9 +30,6 @@ import playsOverrides from "../../data/overrides/plays.json";
 import playsAdditions from "../../data/additions/plays.json";
 import setsOverrides from "../../data/overrides/sets.json";
 import setsAdditions from "../../data/additions/sets.json";
-import seriesOverrides from "../../data/overrides/series.json";
-import seriesAdditions from "../../data/additions/series.json";
-import editionsAdditions from "../../data/additions/editions.json";
 import teamsAdditions from "../../data/additions/teams.json";
 
 // Progress chatter: on in development, and in production only when the
@@ -151,34 +147,79 @@ export function mapSetDetailsToRecords(setDetails) {
 }
 
 /**
- * Fetches detailed editions and IPFS records for every set in the local DB.
- * Progress scales from progressStart to progressEnd while it runs. Used by the
- * IPFS-only refresh and by the empty-editions self-heal in runSmartSync.
+ * Fetches editions (mint counts + retired flags) and IPFS CIDs for a list
+ * of sets using the lightweight batched queries (getMintCounts in 10s,
+ * getSetCIDs in 150-play chunks) instead of getSetDetails, which exceeds
+ * Flow's 100,000-unit computation limit on sets 27 and 52.
  */
-async function fetchAllSetDetails(progressStart, progressEnd) {
-  const sets = await getAllSetsDB();
+async function fetchSetsDetailsLight(sets, progressStart, progressEnd) {
+  if (!sets || sets.length === 0) return { detailedEditions: [], detailedIPFS: [], failedSets: 0, totalSets: 0 };
   const detailedEditions = [];
   const detailedIPFS = [];
   let failedSets = 0;
 
-  for (let i = 0; i < sets.length; i++) {
-    const set = sets[i];
+  // 1. Mint counts + retired flags (10 sets per call, concurrent pool)
+  const mintCounts = {};
+  const setIDs = sets.map((s) => Number(s.id)).sort((a, b) => a - b);
+  const mintChunks = [];
+  for (let i = 0; i < setIDs.length; i += MINT_REFRESH_CHUNK) mintChunks.push(setIDs.slice(i, i + MINT_REFRESH_CHUNK));
+  const midProgress = progressStart + Math.round((progressEnd - progressStart) * 0.25);
+  let mintDone = 0;
+  await inPool(mintChunks, SYNC_CONCURRENCY, async (chunk) => {
     try {
-      const details = await getSetDetails(set.id);
-      const { editions, ipfsRecords } = mapSetDetailsToRecords(details);
-      detailedEditions.push(...editions);
-      detailedIPFS.push(...ipfsRecords);
+      Object.assign(mintCounts, await getMintCounts(chunk));
+    } catch (err) {
+      failedSets += chunk.length;
+      console.warn(`Mint-count fetch failed for sets ${chunk[0]}-${chunk[chunk.length - 1]}:`, err);
+    }
+    mintDone++;
+    if (progressEnd > progressStart) {
+      updateStatus({ progressPercent: progressStart + Math.round((mintDone / mintChunks.length) * (midProgress - progressStart)) });
+    }
+  });
+
+  sets.forEach((set) => {
+    const sid = Number(set.id);
+    const counts = mintCounts[sid] || {};
+    (set.playIDs || []).forEach((rawPlayID, idx) => {
+      const playID = Number(rawPlayID);
+      const mc = counts[playID] || { minted: 0, retired: false };
+      detailedEditions.push({
+        id: `${sid}_${playID}`,
+        setID: sid,
+        playID,
+        momentCount: mc.minted,
+        retired: mc.retired,
+        playOrder: idx + 1
+      });
+    });
+  });
+
+  // 2. IPFS CIDs per set (150 plays per resolver call, concurrent pool)
+  let cidDone = 0;
+  await inPool(sets, SYNC_CONCURRENCY, async (set) => {
+    try {
+      const playIDs = (set.playIDs || []).map(Number);
+      if (playIDs.length > 0) {
+        const rows = await fetchCidRows(set.id, playIDs);
+        detailedIPFS.push(...rows);
+      }
     } catch (err) {
       failedSets++;
-      console.warn(`Failed to sync detailed set details for set ${set.id}:`, err);
+      console.warn(`IPFS CID fetch failed for set ${set.id}:`, err);
     }
-
-    const progress = progressStart + Math.round(((i + 1) / sets.length) * (progressEnd - progressStart));
-    updateStatus({ progressPercent: progress });
-    await wait(10);
-  }
+    cidDone++;
+    if (progressEnd > progressStart) {
+      updateStatus({ progressPercent: midProgress + Math.round((cidDone / sets.length) * (progressEnd - midProgress)) });
+    }
+  });
 
   return { detailedEditions, detailedIPFS, failedSets, totalSets: sets.length };
+}
+
+async function fetchAllSetDetails(progressStart, progressEnd) {
+  const sets = await getAllSetsDB();
+  return fetchSetsDetailsLight(sets, progressStart, progressEnd);
 }
 
 // The stage that means a sync pass just finished and pages should reload from DB
@@ -593,12 +634,10 @@ export async function runSmartSync() {
   try {
     const currentHash = getCurrentOverridesHash();
 
-    // Step 1: Quick Contract Metrics (takes <100ms, Home page loads fast!)
-    // and the cached sync state, in parallel (independent sources)
-    const [liveStats, cachedStatsRead] = await Promise.all([getTopshotStats(), getSyncStatsDB()]);
-    const liveMaxPlayID = liveStats.nextPlayID - 1;
-    const liveMaxSetID = liveStats.nextSetID - 1;
-    let cachedStats = cachedStatsRead;
+    // Step 1: Check local database FIRST so offline / node-down visitors
+    // can still bulk-load the prebuilt seed or recompile local overrides
+    // from _raw without waiting on the Flow access node.
+    let cachedStats = await getSyncStatsDB();
 
     // Reconstruct sync stats if they are missing but the database already contains records
     if (!cachedStats) {
@@ -613,7 +652,7 @@ export async function runSmartSync() {
           id: "current_stats",
           nextPlayID: maxPlayID + 1,
           nextSetID: maxSetID + 1,
-          totalSupply: liveStats.totalSupply,
+          totalSupply: 0,
           overridesHash: currentHash
         };
         await saveSyncStatsDB(cachedStats);
@@ -642,16 +681,22 @@ export async function runSmartSync() {
     }
 
     // CASE 1: No cached stats -> bulk-load the prebuilt seed when the
-    // deployment ships one, else execute the Phased Full Sync. A seeded
-    // database falls through to the incremental path below, which tops up
-    // anything newer than the snapshot and refreshes mint counts.
+    // deployment ships one (works even while offline); fall back to the
+    // Phased Full Sync below when no seed is present.
     if (!cachedStats) {
       cachedStats = await tryLoadSeedDatabase();
-      if (!cachedStats) {
-        log("No DB cache discovered. Initiating Phased Full Sync...");
-        await performPhasedFullSync(liveStats);
-        return;
-      }
+    }
+
+    // Step 2: Live contract counters (<100ms). If offline after seeding or
+    // recompiling, the local database is already ready for every page.
+    const liveStats = await getTopshotStats();
+    const liveMaxPlayID = liveStats.nextPlayID - 1;
+    const liveMaxSetID = liveStats.nextSetID - 1;
+
+    if (!cachedStats) {
+      log("No DB cache or seed discovered. Initiating Phased Full Sync...");
+      await performPhasedFullSync(liveStats);
+      return;
     }
 
     log("DB sync cache found. Processing incremental checks...", { cachedStats, liveStats });
@@ -783,13 +828,14 @@ export async function runSmartSync() {
     };
 
     // Phased Incremental 1: Load/sync sets overview
+    let newSets = [];
     if (setsToFetch.length > 0) {
       updateStatus({ stage: "Phase 1: Loading sets overview..." });
       const setsOverview = await fetchSetsOverviewOnce();
       // FCL decodes UInt32 as strings, so compare numerically: a strict
       // includes() on the numeric setsToFetch IDs never matched anything.
       const setsToFetchIDs = new Set(setsToFetch.map(Number));
-      const newSets = setsOverview.filter(s => setsToFetchIDs.has(Number(s.id)));
+      newSets = setsOverview.filter(s => setsToFetchIDs.has(Number(s.id)));
       
       await saveSetsDB(newSets.map(compileSetMetadata));
       
@@ -798,10 +844,6 @@ export async function runSmartSync() {
         progressPercent: Math.round((completedSteps / totalSteps) * 100)
       });
     }
-
-    // Phased Incremental 2: Process local configurations (instantaneous)
-    updateStatus({ stage: "Phase 2: Indexing local data configurations..." });
-    await wait(100);
 
     // Phased Incremental 3: Sync play metadata
     if (playsToFetch.length > 0) {
@@ -834,19 +876,11 @@ export async function runSmartSync() {
     }
 
     // Phased Incremental 4: Sync detailed IPFS CIDs & edition mint sizes
-    if (setsToFetch.length > 0) {
+    if (newSets.length > 0) {
       updateStatus({ stage: "Phase 4: Syncing IPFS CIDs & edition details..." });
-      
-      for (let id of setsToFetch) {
-        try {
-          const setDetails = await getSetDetails(id);
-          const { editions, ipfsRecords } = mapSetDetailsToRecords(setDetails);
-          await saveEditionsDB(editions);
-          await saveIPFSCIDsDB(ipfsRecords);
-        } catch (err) {
-          console.warn(`Failed to sync set details for set ${id}:`, err);
-        }
-      }
+      const { detailedEditions, detailedIPFS } = await fetchSetsDetailsLight(newSets, 0, 0);
+      if (detailedEditions.length > 0) await saveEditionsDB(detailedEditions);
+      if (detailedIPFS.length > 0) await saveIPFSCIDsDB(detailedIPFS);
     }
 
     // Plays added to stored sets, locks, and media registered since
@@ -936,28 +970,6 @@ async function performPhasedFullSync(liveStats) {
     await saveEditionsDB(initialEditions);
 
     // ----------------------------------------------------
-    // PHASE 2: Load Local Configurations from /data Folder (takes < 50ms)
-    // ----------------------------------------------------
-    updateStatus({ stage: "Phase 2: Loading local configuration files...", progressPercent: 10 });
-
-    // The overrides & additions files are already statically imported and
-    // bundled; log their sizes for visibility without re-importing anything.
-    log("Phase 2 complete: Local overrides & additions files verified.", {
-      overrides: {
-        series: Object.keys(seriesOverrides).length,
-        sets: Object.keys(setsOverrides).length,
-        plays: Object.keys(playsOverrides).length
-      },
-      additions: {
-        series: Object.keys(seriesAdditions).length,
-        sets: Object.keys(setsAdditions).length,
-        plays: Object.keys(playsAdditions).length,
-        editions: Object.keys(editionsAdditions).length
-      }
-    });
-    await wait(200); // Small visual pause for user readability
-
-    // ----------------------------------------------------
     // PHASE 3: Load Plays Metadata (takes ~ 10 seconds)
     // ----------------------------------------------------
     updateStatus({ stage: "Phase 3: Syncing plays metadata database...", progressPercent: 15 });
@@ -991,32 +1003,13 @@ async function performPhasedFullSync(liveStats) {
     await rebuildTeams();
 
     // ----------------------------------------------------
-    // PHASE 4: Load IPFS Media & Editions detailed mint sizes (takes ~ 15 seconds)
+    // PHASE 4: Load IPFS Media & Editions detailed mint sizes
     // ----------------------------------------------------
     await applyNameAliasPass();
     updateStatus({ stage: "Phase 4: Syncing IPFS CIDs & edition details...", progressPercent: 60 });
     log("Phase 4: Querying detailed set edition mint counts and IPFS media files...");
-    
-    const detailedEditions = [];
-    const detailedIPFS = [];
 
-    for (let i = 0; i < setsOverview.length; i++) {
-      const set = setsOverview[i];
-      try {
-        const details = await getSetDetails(set.id);
-        const { editions, ipfsRecords } = mapSetDetailsToRecords(details);
-        detailedEditions.push(...editions);
-        detailedIPFS.push(...ipfsRecords);
-      } catch (err) {
-        console.warn(`Failed to sync detailed set details for set ${set.id}:`, err);
-      }
-
-      // IPFS sync progress scales from 60% up to 98%
-      const ipfsProgress = 60 + Math.round(((i + 1) / setsOverview.length) * 38);
-      updateStatus({ progressPercent: ipfsProgress });
-      
-      await wait(10);
-    }
+    const { detailedEditions, detailedIPFS } = await fetchSetsDetailsLight(setsOverview, 60, 98);
 
     // Bulk save detailed editions and IPFS details
     await saveEditionsDB(detailedEditions);

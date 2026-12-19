@@ -1,7 +1,9 @@
 import { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import { Link, useLocation } from "react-router-dom";
-import { useSyncStatus } from "../hooks/useSyncStatus";
+import { useSyncStatus, useReloadOnSyncComplete } from "../hooks/useSyncStatus";
 import { getSeriesOverrides, ROOKIE_TAGS } from "../services/overrides.service";
+import setsAdditions from "../../data/additions/sets.json";
+import editionsAdditions from "../../data/additions/editions.json";
 import { subscribeAccountContext, getAccountContext, setAccountAddress, clearAccountAddress, reloadAccount, subscribeRecentAddresses, forgetAddress, toggleLinkedAccount, rememberUsername, usernameOf, evmAddressesOf, isEvmAddress } from "../services/account.context";
 import { isAddressLike, lookupUsername } from "../services/username.lookup";
 import { NavSearch } from "./NavSearch";
@@ -97,26 +99,25 @@ export function Navbar() {
     offersReqRef.current = addr;
     setOffersMade({ addr, count: undefined });
     getOffersMadeBy(addr)
-      .then((rows) => setOffersMade({ addr, count: rows.length }))
-      .catch(() => setOffersMade({ addr, count: null }));
+      .then((rows) => { if (offersReqRef.current === addr) setOffersMade({ addr, count: rows.length }); })
+      .catch(() => { if (offersReqRef.current === addr) setOffersMade({ addr, count: null }); });
   };
 
-  // Tag/tier stats need the plays plus the additions files; loaded once,
-  // lazily, the first time the menu opens (dynamic imports keep the
-  // additions JSON out of the main bundle)
+  // Tag/tier stats read plays from IndexedDB lazily on first menu open,
+  // and refresh once sync completes if the menu opened while plays were empty.
   const [statsData, setStatsData] = useState(null);
   const statsReqRef = useRef(false);
+  const loadQuickStats = useCallback(() => {
+    getAllPlaysDB()
+      .then((plays) => setStatsData({ plays, setsAdd: setsAdditions, edsAdd: editionsAdditions }))
+      .catch(() => setStatsData({ plays: [], setsAdd: setsAdditions, edsAdd: editionsAdditions }));
+  }, []);
   const ensureQuickStats = () => {
     if (statsReqRef.current) return;
     statsReqRef.current = true;
-    Promise.all([
-      getAllPlaysDB(),
-      import("../../data/additions/sets.json"),
-      import("../../data/additions/editions.json")
-    ])
-      .then(([plays, setsAdd, edsAdd]) => setStatsData({ plays, setsAdd: setsAdd.default, edsAdd: edsAdd.default }))
-      .catch(() => setStatsData({ plays: [], setsAdd: {}, edsAdd: {} }));
+    loadQuickStats();
   };
+  useReloadOnSyncComplete(() => { if (statsReqRef.current) loadQuickStats(); });
 
   const [copied, setCopied] = useState(false);
   const copiedTimerRef = useRef(null);

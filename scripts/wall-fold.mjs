@@ -18,9 +18,10 @@
 // entry removed from the JSON by hand; the fold never resurrects a
 // sequence number the file dropped, see DROPPED below).
 
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { writeJsonAtomic, writeFileAtomic } from "./lib/json-file.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const FILE = `${ROOT}data/early_adopters.json`;
@@ -138,8 +139,8 @@ const page = [
 if (dry) {
   console.log(JSON.stringify(out, null, 1).slice(0, 2000));
 } else {
-  writeFileSync(FILE, JSON.stringify(out, null, 1) + "\n");
-  writeFileSync(PAGE, page);
+  writeJsonAtomic(FILE, out, { space: 1, trailing: "\n" });
+  writeFileAtomic(PAGE, page);
   if (fresh.length > 0) d1(`UPDATE wall SET folded = 1 WHERE seq <= ${Math.max(...fresh.map((r) => Number(r.seq)))}`);
   console.log(`wrote ${entries.length} entries to data/early_adopters.json and EARLY-ADOPTERS.md${closedAt ? `; Early Adopters closed ${closedAt}` : ""}; commit them and deploy`);
 }

@@ -137,8 +137,9 @@ export function indexBook(book) {
   return idx;
 }
 
-/** Adds an offer record to the book (idempotent by offer id) */
-export function addOffer(book, o, idx) {
+/** Adds an offer record to the book (idempotent by offer id). Pass
+ *  { deferSort: true } during bulk loads and sort book.other once after. */
+export function addOffer(book, o, idx, { deferSort = false } = {}) {
   const id = String(o.offerId);
   if (idx && idx.has(id)) return false;
   if (o.purchased) {
@@ -149,7 +150,7 @@ export function addOffer(book, o, idx) {
   const [bucket, key] = slotOf(o);
   if (bucket === "other") {
     book.other.push([o.collection, o.amount, o.buyer, id, o.createdAt || 0, o.level, o.blob]);
-    book.other.sort((a, b) => b[1] - a[1]);
+    if (!deferSort) book.other.sort((a, b) => b[1] - a[1]);
     if (idx) idx.set(id, ["other", null]);
     return true;
   }
@@ -234,13 +235,17 @@ async function withRetry(fn, attempts = 4) {
 
 /** Timestamp (ms) of a block, or 0 */
 export async function blockTimeMs(height) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
   try {
-    const res = await fetch(`${restBase()}/v1/blocks?height=${height}`);
+    const res = await fetch(`${restBase()}/v1/blocks?height=${height}`, { signal: controller.signal });
     if (!res.ok) return 0;
     const b = await res.json();
     return Date.parse(b?.[0]?.header?.timestamp || "") || 0;
   } catch {
     return 0;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -302,7 +307,7 @@ export async function foldEvents(book, state, from, to, { concurrency = 4, onPro
       if (d.offerId == null) continue;
       const o = offerFromEvent(d, ev.ts);
       if (state.created) state.created[o.offerId] = ev.ts;
-      if (addOffer(book, o, idx)) added++;
+      if (addOffer(book, o, idx, { deferSort: true })) added++;
     } else {
       if (d.offerId != null) {
         if (removeOffer(book, d.offerId, idx)) removed++;
@@ -311,6 +316,7 @@ export async function foldEvents(book, state, from, to, { concurrency = 4, onPro
       if (d.purchased === true) accepted.push(acceptedRowFromEvent(d, ev.ts));
     }
   }
+  if (added > 0 && book.other.length > 1) book.other.sort((a, b) => b[1] - a[1]);
   state.buyers = [...buyers];
   accepted.sort((a, b) => b[0] - a[0]);
   return { accepted, added, removed, windows: windows.length, height };
